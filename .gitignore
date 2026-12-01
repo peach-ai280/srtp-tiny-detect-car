@@ -40,6 +40,8 @@ dataset/
 results/raw/*.log
 results/raw/*.csv
 !results/指标表_*.csv
+# 实验记录的逐帧原始数据要能追溯，单独放行（每个约 100 KB）
+!results/raw/EXP-*.csv
 *.log
 
 # ---- IDE / 系统 ----
