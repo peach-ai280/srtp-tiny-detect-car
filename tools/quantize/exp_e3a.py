@@ -227,8 +227,13 @@ def quantize(model_in: str, model_out: str, calib: List[str], input_name: str,
           % (model_in, model_out, time.time() - t0, method, len(calib), op_types, per_channel))
 
 
-def add_taps(qmodel: str, out_path: str) -> List[str]:
-    """把每个 QuantizeLinear 的 int8 输出暴露成 graph output"""
+def add_taps(qmodel: str, out_path: str) -> Tuple[List[str], int, int]:
+    """把每个 QuantizeLinear 的 int8 输出暴露成 graph output
+
+    返回 (taps, zero_point 为 0 的个数, 总个数)。后者要写进 summary.json，
+    因为"是否对称"决定了 ==±127 数到的是溢出还是零点——这是结果可不可用的前提，
+    不能只在屏幕上打印一次就过去了（2026-12-01 曾因此得出虚假的 8.35% 饱和率）。
+    """
     m = onnx.load(qmodel)
     try:
         m = onnx.shape_inference.infer_shapes(m)
@@ -271,7 +276,7 @@ def add_taps(qmodel: str, out_path: str) -> List[str]:
     print("[taps] 对称(zero_point=0) %d/%d" % (n_zp0, n_zp))
     if n_zp0 < n_zp:
         print("  !! 存在非对称张量，==-128 会是零点而非溢出，饱和率不可用")
-    return taps
+    return taps, n_zp0, n_zp
 
 
 # --------------------------------------------------------------------------
@@ -401,7 +406,7 @@ def main():
     if not os.path.exists(qpath):
         quantize(args.model, qpath, calib, iname, size, args.calib_method,
                  args.op_types, args.per_channel, args.percentile)
-    taps = add_taps(qpath, tpath)
+    taps, n_zp0, n_zp = add_taps(qpath, tpath)
 
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -535,6 +540,12 @@ def main():
                                    "反向": bool(a == a and a < 0.5),
                                    "n_pos": int(y.sum())}
 
+    # 框级召回/精确必须从 rows 汇总：循环里的 tp/fp/fn 每帧被覆盖，
+    # 直接用会得到"最后一帧"的数，看起来很正常但完全错。
+    tp_sum = int(sum(int(r["tp"]) for r in rows))
+    fp_sum = int(sum(int(r["fp"]) for r in rows))
+    fn_sum = int(sum(int(r["fn"]) for r in rows))
+
     summary = {
         "config": {
             "model": os.path.basename(args.model), "size": size,
@@ -549,6 +560,12 @@ def main():
         "n_wrong_anyfp": int(y_fp.sum()),
         "sat_mean_pct": round(float(np.mean(signals["饱和率(层均值)"])) * 100, 5),
         "sat_p99_pct": round(float(np.percentile(signals["饱和率(层均值)"], 99)) * 100, 5),
+        # ---- 自查项：这三条不过，上面所有 AUC 都不能用 ----
+        "zero_point_symmetric": bool(n_zp0 == n_zp),
+        "n_zp_zero": int(n_zp0),
+        "n_zp_total": int(n_zp),
+        "recall_box": round(float(tp_sum / max(1, tp_sum + fn_sum)), 4),
+        "precision_box": round(float(tp_sum / max(1, tp_sum + fp_sum)), 4),
     }
     with open(os.path.join(args.out, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
